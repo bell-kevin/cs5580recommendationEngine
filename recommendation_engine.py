@@ -11,6 +11,8 @@ offers an interactive console application that supports:
 * Recommending movies after each selection using a simple K-nearest-neighbour
   (KNN) approach that uses title words, release year, genres and description
   tokens to compute similarity.
+* Displaying the IMDB rating and poster URL alongside every movie listing in
+  the interface (extra credit requirement).
 
 Usage::
 
@@ -35,9 +37,14 @@ from __future__ import annotations
 
 import argparse
 import csv
+import json
+import os
 import random
 import re
 import sys
+import urllib.error
+import urllib.parse
+import urllib.request
 from collections import Counter, defaultdict
 from dataclasses import dataclass
 from math import sqrt
@@ -59,6 +66,55 @@ class Movie:
     genres: Tuple[str, ...]
     imdb_id: Optional[str]
     overview: str
+
+
+@dataclass(frozen=True)
+class ImdbMetadata:
+    """Metadata fetched from OMDb/IMDB for display purposes."""
+
+    rating: Optional[str]
+    poster_url: Optional[str]
+
+
+class ImdbClient:
+    """Fetch IMDB details such as rating and poster with basic caching."""
+
+    API_URL = "https://www.omdbapi.com/"
+
+    def __init__(self, api_key: Optional[str] = None):
+        # ``trilogy`` is a commonly available demo key for the OMDb API. Users
+        # can override it via the ``OMDB_API_KEY`` environment variable.
+        self._api_key = api_key or os.environ.get("OMDB_API_KEY", "trilogy")
+        self._cache: Dict[str, ImdbMetadata] = {}
+
+    def fetch(self, imdb_id: Optional[str]) -> ImdbMetadata:
+        if not imdb_id:
+            return ImdbMetadata(rating=None, poster_url=None)
+        if imdb_id in self._cache:
+            return self._cache[imdb_id]
+
+        query = urllib.parse.urlencode({"i": imdb_id, "apikey": self._api_key})
+        url = f"{self.API_URL}?{query}"
+
+        rating_value: Optional[str] = None
+        poster_value: Optional[str] = None
+        try:
+            with urllib.request.urlopen(url, timeout=10) as response:
+                payload = json.load(response)
+        except (urllib.error.URLError, TimeoutError, json.JSONDecodeError):
+            payload = None
+
+        if isinstance(payload, dict) and payload.get("Response") == "True":
+            rating = payload.get("imdbRating")
+            if rating and rating.upper() != "N/A":
+                rating_value = rating
+            poster = payload.get("Poster")
+            if poster and poster.upper() != "N/A":
+                poster_value = poster
+
+        metadata = ImdbMetadata(rating=rating_value, poster_url=poster_value)
+        self._cache[imdb_id] = metadata
+        return metadata
 
 
 # ---------------------------------------------------------------------------
@@ -191,7 +247,7 @@ class MovieRecommender:
 
     K_NEIGHBOURS = 10
 
-    def __init__(self, movies: Sequence[Movie]):
+    def __init__(self, movies: Sequence[Movie], imdb_client: Optional[ImdbClient] = None):
         if not movies:
             raise ValueError("The movie catalogue is empty.")
         self._movies: Dict[int, Movie] = {movie.movie_id: movie for movie in movies}
@@ -200,6 +256,7 @@ class MovieRecommender:
         self._selected_movie_ids: List[int] = []
         self._current_display: List[int] = []
         self._last_recommendations: List[int] = []
+        self._imdb_client = imdb_client or ImdbClient()
 
     # ------------------------------------------------------------------
     # Public API used by the CLI
@@ -265,6 +322,10 @@ class MovieRecommender:
     def get_movie(self, movie_id: int) -> Optional[Movie]:
         return self._movies.get(movie_id)
 
+    @property
+    def imdb_client(self) -> ImdbClient:
+        return self._imdb_client
+
     def search_by_title(self, query: str) -> List[int]:
         query_lower = query.lower()
         matches = [movie_id for movie_id, movie in self._movies.items() if query_lower in movie.title.lower()]
@@ -328,7 +389,7 @@ def load_movies(data_dir: Path) -> List[Movie]:
 # Command line interface
 
 
-def print_movie_list(movies: Sequence[Movie], header: str) -> None:
+def print_movie_list(movies: Sequence[Movie], header: str, imdb_client: Optional[ImdbClient] = None) -> None:
     if header:
         print(f"\n{header}")
         print("-" * len(header))
@@ -338,18 +399,29 @@ def print_movie_list(movies: Sequence[Movie], header: str) -> None:
     for movie in movies:
         genres_display = ", ".join(movie.genres) if movie.genres else "Unknown genres"
         year_display = movie.year if movie.year is not None else "Unknown year"
-        print(f"{movie.movie_id:>5} | {movie.title} | {year_display} | {genres_display}")
+        rating_display = "Unavailable"
+        poster_display = "Unavailable"
+        if imdb_client is not None:
+            metadata = imdb_client.fetch(movie.imdb_id)
+            if metadata.rating:
+                rating_display = metadata.rating
+            if metadata.poster_url:
+                poster_display = metadata.poster_url
+        print(
+            f"{movie.movie_id:>5} | {movie.title} | {year_display} | {genres_display} | "
+            f"IMDB rating: {rating_display} | Poster: {poster_display}"
+        )
 
 
 def print_selected_movies(recommender: MovieRecommender) -> None:
     selections = list(recommender.selected_movies)
     header = "Selected movies" if selections else "No movies selected yet"
-    print_movie_list(selections, header)
+    print_movie_list(selections, header, recommender.imdb_client)
 
 
 def display_movie_ids(recommender: MovieRecommender, movie_ids: Sequence[int], header: str) -> None:
     movies = [recommender.get_movie(movie_id) for movie_id in movie_ids if recommender.get_movie(movie_id) is not None]
-    print_movie_list([movie for movie in movies if movie], header)
+    print_movie_list([movie for movie in movies if movie], header, recommender.imdb_client)
 
 
 def show_initial_recommendations(recommender: MovieRecommender) -> None:
