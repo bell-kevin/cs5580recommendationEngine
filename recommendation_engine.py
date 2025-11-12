@@ -1,4 +1,4 @@
-"""Command-line movie recommendation engine using KNN similarity.
+"""Command-line movie recommendation engine using transformer embeddings.
 
 This script satisfies the assignment requirements described in ``README.md``.
 It loads movie metadata from ``movies.csv`` and ``movies_description.csv`` and
@@ -8,9 +8,9 @@ offers an interactive console application that supports:
 * Searching for movies by title keywords or release year.
 * Allowing the user to select movies and showing the running list of
   selections.
-* Recommending movies after each selection using a simple K-nearest-neighbour
-  (KNN) approach that uses title words, release year, genres and description
-  tokens to compute similarity.
+* Recommending movies after each selection using a sentence-transformer model
+  that compares neural text embeddings of the catalogue with the viewer's
+  current picks.
 * Displaying the IMDB rating and the actual IMDB poster image alongside every
   movie listing in the interface (extra credit requirement).
 
@@ -50,11 +50,14 @@ import textwrap
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections import Counter, defaultdict
 from dataclasses import dataclass
-from math import sqrt
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+
+try:  # pragma: no cover - numpy may be installed at runtime
+    import numpy as np
+except ImportError:  # pragma: no cover - fallback handled later
+    np = None  # type: ignore[assignment]
 
 
 # ---------------------------------------------------------------------------
@@ -73,6 +76,8 @@ def ensure_dependencies() -> None:
 
     dependency_map = {
         "Pillow": ("PIL", "Pillow>=10.0"),
+        "NumPy": ("numpy", "numpy>=1.24"),
+        "Sentence Transformers": ("sentence_transformers", "sentence-transformers>=2.2.2"),
     }
 
     python_executable = sys.executable
@@ -490,10 +495,7 @@ class PosterGallery:
 
 
 # ---------------------------------------------------------------------------
-# Utility functions
-
-
-TITLE_TOKEN_PATTERN = re.compile(r"[A-Za-z0-9']+")
+# Transformer embedding utilities
 
 
 def parse_year_from_title(title: str) -> Optional[int]:
@@ -506,12 +508,6 @@ def parse_year_from_title(title: str) -> Optional[int]:
         return int(match.group(1))
     except ValueError:  # Should not happen but keeps the helper robust.
         return None
-
-
-def tokenize(text: str) -> List[str]:
-    """Tokenise ``text`` into lowercase alphanumeric words."""
-
-    return [token.lower() for token in TITLE_TOKEN_PATTERN.findall(text)]
 
 
 def normalise_imdb_id(raw_id: str) -> str:
@@ -530,84 +526,95 @@ def normalise_imdb_id(raw_id: str) -> str:
     return f"tt{int(numeric):07d}"
 
 
+def _require_numpy() -> Any:
+    """Return the NumPy module, importing it on demand."""
+
+    global np
+    if np is None:
+        try:
+            np = importlib.import_module("numpy")  # type: ignore[assignment]
+        except ImportError as exc:  # pragma: no cover - should be handled by ensure_dependencies
+            raise RuntimeError("NumPy is required for transformer recommendations.") from exc
+    return np  # type: ignore[return-value]
+
+
 # ---------------------------------------------------------------------------
-# Feature extraction and vector utilities
+# Transformer-powered embedding index
 
 
-FeatureVector = Dict[str, float]
+class TransformerEmbeddingIndex:
+    """Create and store neural embeddings for each movie."""
 
+    def __init__(
+        self,
+        movies: Sequence[Movie],
+        model_name: str = "sentence-transformers/all-MiniLM-L6-v2",
+    ):
+        self._model_name = model_name
+        self._movie_embeddings: Dict[int, np.ndarray] = {}
+        self._available = False
+        self._initialise_embeddings(movies)
 
-def cosine_similarity(vec_a: FeatureVector, vec_b: FeatureVector) -> float:
-    """Compute cosine similarity between two sparse vectors."""
+    def is_available(self) -> bool:
+        return self._available
 
-    if not vec_a or not vec_b:
-        return 0.0
-    dot_product = 0.0
-    for key, value in vec_a.items():
-        dot_product += value * vec_b.get(key, 0.0)
-    if dot_product == 0.0:
-        return 0.0
-    norm_a = sqrt(sum(value * value for value in vec_a.values()))
-    norm_b = sqrt(sum(value * value for value in vec_b.values()))
-    if norm_a == 0.0 or norm_b == 0.0:
-        return 0.0
-    return dot_product / (norm_a * norm_b)
+    def embedding_for(self, movie_id: int) -> Optional[np.ndarray]:
+        return self._movie_embeddings.get(movie_id)
 
+    def items(self) -> Iterable[Tuple[int, np.ndarray]]:
+        return self._movie_embeddings.items()
 
-class FeatureBuilder:
-    """Create TF-IDF style feature vectors for the movie metadata."""
+    def _initialise_embeddings(self, movies: Sequence[Movie]) -> None:
+        movie_texts: List[str] = []
+        movie_ids: List[int] = []
+        for movie in movies:
+            movie_ids.append(movie.movie_id)
+            movie_texts.append(self._compose_movie_text(movie))
 
-    def __init__(self, movies: Sequence[Movie]):
-        self._movies = movies
-        self._idf: Dict[str, float] = {}
-        self._vectors: Dict[int, FeatureVector] = {}
-        self._build()
+        if not movie_ids:
+            return
 
-    def _collect_feature_counts(self) -> List[Counter[str]]:
-        counts: List[Counter[str]] = []
-        for movie in self._movies:
-            feature_counter: Counter[str] = Counter()
+        try:
+            from sentence_transformers import SentenceTransformer
+        except ImportError as exc:  # pragma: no cover - handled via ensure_dependencies
+            print(
+                "Failed to import sentence-transformers. Transformer recommendations will be disabled.",
+                file=sys.stderr,
+            )
+            print(f"Import error: {exc}", file=sys.stderr)
+            return
 
-            for genre in movie.genres:
-                feature_counter[f"genre:{genre}"] += 1
+        try:
+            model = SentenceTransformer(self._model_name)
+            embeddings = model.encode(
+                movie_texts,
+                convert_to_numpy=True,
+                normalize_embeddings=True,
+                show_progress_bar=False,
+            )
+        except Exception as exc:  # pragma: no cover - defensive against runtime issues
+            print(
+                "Failed to generate transformer embeddings. Falling back to random recommendations.",
+                file=sys.stderr,
+            )
+            print(f"Model error: {exc}", file=sys.stderr)
+            return
 
-            if movie.year is not None:
-                feature_counter[f"year:{movie.year}"] += 1
-                feature_counter[f"decade:{movie.year // 10 * 10}"] += 1
+        numpy = _require_numpy()
+        for movie_id, vector in zip(movie_ids, embeddings):
+            self._movie_embeddings[movie_id] = numpy.asarray(vector, dtype=numpy.float32)
 
-            for token in tokenize(movie.title):
-                feature_counter[f"title:{token}"] += 1
+        self._available = True
 
-            if movie.overview:
-                for token in tokenize(movie.overview):
-                    feature_counter[f"overview:{token}"] += 1
-
-            counts.append(feature_counter)
-        return counts
-
-    def _build(self) -> None:
-        counts = self._collect_feature_counts()
-        document_frequency: Counter[str] = Counter()
-        for feature_counter in counts:
-            document_frequency.update(feature_counter.keys())
-
-        total_documents = len(counts)
-        for feature, df in document_frequency.items():
-            self._idf[feature] = 1.0 + max(0.0, (total_documents / (1 + df)))
-
-        for movie, feature_counter in zip(self._movies, counts):
-            vector: FeatureVector = {}
-            if not feature_counter:
-                self._vectors[movie.movie_id] = vector
-                continue
-            length = sum(feature_counter.values())
-            for feature, raw_count in feature_counter.items():
-                tf = raw_count / length
-                vector[feature] = tf * self._idf[feature]
-            self._vectors[movie.movie_id] = vector
-
-    def vector_for(self, movie_id: int) -> FeatureVector:
-        return self._vectors.get(movie_id, {})
+    def _compose_movie_text(self, movie: Movie) -> str:
+        segments = [movie.title.strip()]
+        if movie.genres:
+            segments.append("Genres: " + ", ".join(movie.genres))
+        if movie.year is not None:
+            segments.append(f"Released in {movie.year}")
+        if movie.overview:
+            segments.append(movie.overview.strip())
+        return " \n".join(segment for segment in segments if segment)
 
 
 # ---------------------------------------------------------------------------
@@ -615,20 +622,21 @@ class FeatureBuilder:
 
 
 class MovieRecommender:
-    """Interactive recommendation engine using KNN similarity."""
+    """Interactive recommendation engine using transformer similarity."""
 
-    K_NEIGHBOURS = 10
+    RECOMMENDATION_COUNT = 10
 
     def __init__(
         self,
         movies: Sequence[Movie],
         imdb_client: Optional[ImdbClient] = None,
         poster_gallery: Optional[PosterGallery] = None,
+        embedding_index: Optional[TransformerEmbeddingIndex] = None,
     ):
         if not movies:
             raise ValueError("The movie catalogue is empty.")
         self._movies: Dict[int, Movie] = {movie.movie_id: movie for movie in movies}
-        self._feature_builder = FeatureBuilder(movies)
+        self._embedding_index = embedding_index or TransformerEmbeddingIndex(movies)
 
         self._selected_movie_ids: List[int] = []
         self._current_display: List[int] = []
@@ -645,39 +653,44 @@ class MovieRecommender:
 
     def random_recommendations(self) -> List[int]:
         population = [movie_id for movie_id in self._movies if movie_id not in self._selected_movie_ids]
-        sample_size = min(self.K_NEIGHBOURS, len(population))
+        sample_size = min(self.RECOMMENDATION_COUNT, len(population))
         return random.sample(population, sample_size)
 
-    def knn_recommendations(self) -> List[int]:
+    def neural_recommendations(self) -> List[int]:
         if not self._selected_movie_ids:
             return self.random_recommendations()
+        if not self._embedding_index.is_available():
+            return self.random_recommendations()
 
-        aggregate_vector = self._aggregate_selected_vector()
+        numpy = _require_numpy()
+
+        selected_vectors: List[Any] = []
+        for movie_id in self._selected_movie_ids:
+            vector = self._embedding_index.embedding_for(movie_id)
+            if vector is not None:
+                selected_vectors.append(vector)
+
+        if not selected_vectors:
+            return self.random_recommendations()
+
+        aggregate_vector = numpy.mean(numpy.vstack(selected_vectors), axis=0)
+        norm = float(numpy.linalg.norm(aggregate_vector))
+        if norm == 0.0 or not numpy.isfinite(norm):
+            return self.random_recommendations()
+        aggregate_vector /= norm
+
         scored: List[Tuple[float, int]] = []
-        for movie_id in self._movies:
-            if movie_id in self._selected_movie_ids:
+        selected_set = set(self._selected_movie_ids)
+        for movie_id, embedding in self._embedding_index.items():
+            if movie_id in selected_set:
                 continue
-            vector = self._feature_builder.vector_for(movie_id)
-            score = cosine_similarity(aggregate_vector, vector)
-            if score <= 0.0:
+            score = float(numpy.dot(aggregate_vector, embedding))
+            if numpy.isnan(score) or score <= 0.0:
                 continue
             scored.append((score, movie_id))
 
         scored.sort(key=lambda item: (-item[0], self._movies[item[1]].title))
-        return [movie_id for _, movie_id in scored[: self.K_NEIGHBOURS]]
-
-    def _aggregate_selected_vector(self) -> FeatureVector:
-        aggregate: defaultdict[str, float] = defaultdict(float)
-        for movie_id in self._selected_movie_ids:
-            vector = self._feature_builder.vector_for(movie_id)
-            for feature, value in vector.items():
-                aggregate[feature] += value
-
-        count = len(self._selected_movie_ids)
-        if count:
-            for feature in list(aggregate.keys()):
-                aggregate[feature] /= count
-        return dict(aggregate)
+        return [movie_id for _, movie_id in scored[: self.RECOMMENDATION_COUNT]]
 
     def set_current_display(self, movie_ids: Iterable[int]) -> None:
         self._current_display = list(movie_ids)
@@ -865,7 +878,7 @@ def handle_search(recommender: MovieRecommender, arguments: List[str]) -> None:
         print(f"No results found for the given search.")
         return
 
-    min_to_show = min(len(results), max(MovieRecommender.K_NEIGHBOURS, 1))
+    min_to_show = min(len(results), max(MovieRecommender.RECOMMENDATION_COUNT, 1))
     shown_movie_ids = results[:min_to_show]
     recommender.set_current_display(shown_movie_ids)
     display_movie_ids(recommender, shown_movie_ids, header)
@@ -893,7 +906,7 @@ def handle_select(recommender: MovieRecommender, arguments: List[str]) -> None:
     print(f"Added '{movie.title}' to your selection list.")
     print_selected_movies(recommender)
 
-    new_recommendations = recommender.knn_recommendations()
+    new_recommendations = recommender.neural_recommendations()
     recommender.set_last_recommendations(new_recommendations)
     recommender.set_current_display(new_recommendations)
     display_movie_ids(recommender, new_recommendations, "Recommendations based on your selections")
@@ -910,7 +923,7 @@ def handle_clear(recommender: MovieRecommender) -> None:
 
 def handle_recommend(recommender: MovieRecommender) -> None:
     if recommender.selected_movies:
-        recommendations = recommender.knn_recommendations()
+        recommendations = recommender.neural_recommendations()
         recommender.set_last_recommendations(recommendations)
         recommender.set_current_display(recommendations)
         header = "Updated recommendations"
