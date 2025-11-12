@@ -11,8 +11,8 @@ offers an interactive console application that supports:
 * Recommending movies after each selection using a simple K-nearest-neighbour
   (KNN) approach that uses title words, release year, genres and description
   tokens to compute similarity.
-* Displaying the IMDB rating and poster URL alongside every movie listing in
-  the interface (extra credit requirement).
+* Displaying the IMDB rating and the actual IMDB poster image alongside every
+  movie listing in the interface (extra credit requirement).
 
 Usage::
 
@@ -37,6 +37,8 @@ from __future__ import annotations
 
 import argparse
 import csv
+import importlib.util
+import io
 import json
 import os
 import random
@@ -49,7 +51,7 @@ from collections import Counter, defaultdict
 from dataclasses import dataclass
 from math import sqrt
 from pathlib import Path
-from typing import Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 
 # ---------------------------------------------------------------------------
@@ -115,6 +117,158 @@ class ImdbClient:
         metadata = ImdbMetadata(rating=rating_value, poster_url=poster_value)
         self._cache[imdb_id] = metadata
         return metadata
+
+
+# ---------------------------------------------------------------------------
+# Poster gallery utilities
+
+
+class PosterGallery:
+    """Download posters and display them as real images in a collage window."""
+
+    def __init__(self, columns: int = 5, thumbnail_width: int = 220):
+        self._columns = max(1, columns)
+        self._thumb_width = max(60, thumbnail_width)
+        self._image_module: Optional[Any] = None
+        self._image_tk_module: Optional[Any] = None
+        self._tk_module: Optional[Any] = None
+        self._ttk_module: Optional[Any] = None
+        self._supported = True
+        if importlib.util.find_spec("PIL.Image") is not None:
+            from PIL import Image as pil_image  # type: ignore
+
+            self._image_module = pil_image
+        else:
+            self._supported = False
+        if importlib.util.find_spec("PIL.ImageTk") is not None:
+            from PIL import ImageTk as pil_imagetk  # type: ignore
+
+            self._image_tk_module = pil_imagetk
+        else:
+            self._supported = False
+        try:
+            import tkinter as tk  # type: ignore
+            from tkinter import ttk  # type: ignore
+        except Exception:  # pragma: no cover - Tk may be unavailable
+            self._tk_module = None
+            self._ttk_module = None
+            self._supported = False
+        else:
+            self._tk_module = tk
+            self._ttk_module = ttk
+        self._cache: Dict[str, Optional[Any]] = {}
+        self._last_signature: Optional[Tuple[str, ...]] = None
+        self._tk_root: Optional[Any] = None
+        self._photo_refs: List[Any] = []
+        self._tk_close_handler_registered = False
+
+    def is_available(self) -> bool:
+        return (
+            self._supported
+            and self._image_module is not None
+            and self._image_tk_module is not None
+            and self._tk_module is not None
+            and self._ttk_module is not None
+        )
+
+    def _load_image(self, url: str) -> Optional[Any]:
+        if url in self._cache:
+            return self._cache[url]
+        try:
+            with urllib.request.urlopen(url, timeout=10) as response:
+                image_data = response.read()
+        except (urllib.error.URLError, TimeoutError, ValueError):
+            self._cache[url] = None
+            return None
+        image = None
+        if self._image_module is not None:
+            try:
+                image = self._image_module.open(io.BytesIO(image_data))
+            except Exception:  # pragma: no cover - defensive against corrupt images
+                image = None
+        if image is not None:
+            image = image.convert("RGB")
+        self._cache[url] = image
+        return image
+
+    def display(self, poster_items: Sequence[Tuple[str, str]], title: str) -> None:
+        if not self.is_available() or not poster_items:
+            return
+        signature = tuple(sorted(f"{name}:{url}" for name, url in poster_items))
+        if signature == self._last_signature:
+            return
+        images: List[Tuple[str, Any]] = []
+        for name, url in poster_items:
+            image = self._load_image(url)
+            if image is None or image.width == 0 or image.height == 0:
+                continue
+            aspect = image.height / image.width
+            target_width = self._thumb_width
+            target_height = max(1, int(target_width * aspect))
+            resized = image.resize((target_width, target_height))
+            images.append((name, resized))
+        if not images:
+            return
+
+        tk = self._tk_module
+        ttk = self._ttk_module
+        imagetk = self._image_tk_module
+        if tk is None or ttk is None or imagetk is None:
+            self._supported = False
+            return
+
+        if self._tk_root is None:
+            try:
+                self._tk_root = tk.Tk()
+            except tk.TclError:  # pragma: no cover - Tk may be misconfigured
+                self._tk_root = None
+                self._supported = False
+                return
+            self._tk_root.title(title)
+            self._tk_root.configure(background="#0c0c0c")
+            self._tk_root.withdraw()
+            self._tk_close_handler_registered = False
+            self._supported = True
+        else:
+            self._tk_root.title(title)
+            self._supported = True
+
+        for widget in self._tk_root.winfo_children():
+            widget.destroy()
+
+        container = ttk.Frame(self._tk_root, padding=8)
+        container.grid(row=0, column=0, sticky="nsew")
+        self._tk_root.grid_rowconfigure(0, weight=1)
+        self._tk_root.grid_columnconfigure(0, weight=1)
+
+        self._photo_refs = []
+        for index, (name, image) in enumerate(images):
+            row = index // self._columns
+            column = index % self._columns
+            frame = ttk.Frame(container, padding=4)
+            frame.grid(row=row, column=column, padx=4, pady=4)
+
+            photo = imagetk.PhotoImage(image)
+            self._photo_refs.append(photo)
+            label = ttk.Label(frame, image=photo)
+            label.pack()
+
+            name_label = ttk.Label(frame, text=name, wraplength=self._thumb_width, justify="center")
+            name_label.pack(pady=(4, 0))
+
+        if not self._tk_close_handler_registered:
+            self._tk_root.protocol("WM_DELETE_WINDOW", self._handle_close)
+            self._tk_close_handler_registered = True
+
+        self._tk_root.deiconify()
+        self._tk_root.update_idletasks()
+        self._tk_root.update()
+        self._last_signature = signature
+
+    def _handle_close(self) -> None:
+        if self._tk_root is not None:
+            self._tk_root.withdraw()
+        self._last_signature = None
 
 
 # ---------------------------------------------------------------------------
@@ -247,7 +401,12 @@ class MovieRecommender:
 
     K_NEIGHBOURS = 10
 
-    def __init__(self, movies: Sequence[Movie], imdb_client: Optional[ImdbClient] = None):
+    def __init__(
+        self,
+        movies: Sequence[Movie],
+        imdb_client: Optional[ImdbClient] = None,
+        poster_gallery: Optional[PosterGallery] = None,
+    ):
         if not movies:
             raise ValueError("The movie catalogue is empty.")
         self._movies: Dict[int, Movie] = {movie.movie_id: movie for movie in movies}
@@ -257,6 +416,7 @@ class MovieRecommender:
         self._current_display: List[int] = []
         self._last_recommendations: List[int] = []
         self._imdb_client = imdb_client or ImdbClient()
+        self._poster_gallery = poster_gallery or PosterGallery()
 
     # ------------------------------------------------------------------
     # Public API used by the CLI
@@ -326,6 +486,10 @@ class MovieRecommender:
     def imdb_client(self) -> ImdbClient:
         return self._imdb_client
 
+    @property
+    def poster_gallery(self) -> PosterGallery:
+        return self._poster_gallery
+
     def search_by_title(self, query: str) -> List[int]:
         query_lower = query.lower()
         matches = [movie_id for movie_id, movie in self._movies.items() if query_lower in movie.title.lower()]
@@ -389,13 +553,19 @@ def load_movies(data_dir: Path) -> List[Movie]:
 # Command line interface
 
 
-def print_movie_list(movies: Sequence[Movie], header: str, imdb_client: Optional[ImdbClient] = None) -> None:
+def print_movie_list(
+    movies: Sequence[Movie],
+    header: str,
+    imdb_client: Optional[ImdbClient] = None,
+    poster_gallery: Optional[PosterGallery] = None,
+) -> None:
     if header:
         print(f"\n{header}")
         print("-" * len(header))
     if not movies:
         print("(no movies to display)")
         return
+    posters_to_display: List[Tuple[str, str]] = []
     for movie in movies:
         genres_display = ", ".join(movie.genres) if movie.genres else "Unknown genres"
         year_display = movie.year if movie.year is not None else "Unknown year"
@@ -407,21 +577,42 @@ def print_movie_list(movies: Sequence[Movie], header: str, imdb_client: Optional
                 rating_display = metadata.rating
             if metadata.poster_url:
                 poster_display = metadata.poster_url
-        print(
+                if poster_gallery is not None and poster_gallery.is_available():
+                    posters_to_display.append((movie.title, metadata.poster_url))
+
+        detail_line = (
             f"{movie.movie_id:>5} | {movie.title} | {year_display} | {genres_display} | "
-            f"IMDB rating: {rating_display} | Poster: {poster_display}"
+            f"IMDB rating: {rating_display}"
         )
+        if poster_display == "Unavailable":
+            poster_suffix = poster_display
+        elif poster_gallery is not None and poster_gallery.is_available():
+            poster_suffix = "(see poster window)"
+        elif poster_gallery is not None and not poster_gallery.is_available():
+            poster_suffix = f"{poster_display} (install Pillow with Tk support to view posters)"
+        else:
+            poster_suffix = poster_display
+        print(f"{detail_line} | Poster: {poster_suffix}")
+
+    if poster_gallery is not None and poster_gallery.is_available() and posters_to_display:
+        gallery_title = header or "Movie posters"
+        poster_gallery.display(posters_to_display, gallery_title)
 
 
 def print_selected_movies(recommender: MovieRecommender) -> None:
     selections = list(recommender.selected_movies)
     header = "Selected movies" if selections else "No movies selected yet"
-    print_movie_list(selections, header, recommender.imdb_client)
+    print_movie_list(selections, header, recommender.imdb_client, recommender.poster_gallery)
 
 
 def display_movie_ids(recommender: MovieRecommender, movie_ids: Sequence[int], header: str) -> None:
     movies = [recommender.get_movie(movie_id) for movie_id in movie_ids if recommender.get_movie(movie_id) is not None]
-    print_movie_list([movie for movie in movies if movie], header, recommender.imdb_client)
+    print_movie_list(
+        [movie for movie in movies if movie],
+        header,
+        recommender.imdb_client,
+        recommender.poster_gallery,
+    )
 
 
 def show_initial_recommendations(recommender: MovieRecommender) -> None:
