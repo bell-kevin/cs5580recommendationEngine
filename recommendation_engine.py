@@ -200,6 +200,7 @@ class PosterGallery:
         self._tk_root: Optional[Any] = None
         self._photo_refs: List[Any] = []
         self._tk_close_handler_registered = False
+        self._current_theme: Optional[str] = None
 
     def is_available(self) -> bool:
         return (
@@ -264,7 +265,6 @@ class PosterGallery:
                 self._supported = False
                 return
             self._tk_root.title(title)
-            self._tk_root.configure(background="#0c0c0c")
             self._tk_root.withdraw()
             self._tk_close_handler_registered = False
             self._supported = True
@@ -272,10 +272,14 @@ class PosterGallery:
             self._tk_root.title(title)
             self._supported = True
 
+        theme = self._detect_system_theme()
+        if theme != self._current_theme:
+            self._apply_theme(theme)
+
         for widget in self._tk_root.winfo_children():
             widget.destroy()
 
-        container = ttk.Frame(self._tk_root, padding=8)
+        container = ttk.Frame(self._tk_root, padding=8, style="Poster.TFrame")
         container.grid(row=0, column=0, sticky="nsew")
         self._tk_root.grid_rowconfigure(0, weight=1)
         self._tk_root.grid_columnconfigure(0, weight=1)
@@ -284,15 +288,21 @@ class PosterGallery:
         for index, (name, image) in enumerate(images):
             row = index // self._columns
             column = index % self._columns
-            frame = ttk.Frame(container, padding=4)
+            frame = ttk.Frame(container, padding=4, style="Poster.TFrame")
             frame.grid(row=row, column=column, padx=4, pady=4)
 
             photo = imagetk.PhotoImage(image)
             self._photo_refs.append(photo)
-            label = ttk.Label(frame, image=photo)
+            label = ttk.Label(frame, image=photo, style="PosterImage.TLabel")
             label.pack()
 
-            name_label = ttk.Label(frame, text=name, wraplength=self._thumb_width, justify="center")
+            name_label = ttk.Label(
+                frame,
+                text=name,
+                wraplength=self._thumb_width,
+                justify="center",
+                style="PosterName.TLabel",
+            )
             name_label.pack(pady=(4, 0))
 
         if not self._tk_close_handler_registered:
@@ -308,6 +318,105 @@ class PosterGallery:
         if self._tk_root is not None:
             self._tk_root.withdraw()
         self._last_signature = None
+
+    def _detect_system_theme(self) -> str:
+        theme_detectors = (
+            self._detect_macos_theme,
+            self._detect_windows_theme,
+            self._detect_linux_theme,
+        )
+        for detector in theme_detectors:
+            detected = detector()
+            if detected in {"dark", "light"}:
+                return detected
+        return "dark"
+
+    def _detect_macos_theme(self) -> Optional[str]:
+        if sys.platform != "darwin":
+            return None
+        try:
+            output = subprocess.check_output(
+                ["defaults", "read", "-g", "AppleInterfaceStyle"],
+                stderr=subprocess.DEVNULL,
+            )
+        except (subprocess.CalledProcessError, FileNotFoundError, PermissionError, OSError):
+            return None
+        theme_value = output.decode("utf-8", "ignore").strip().lower()
+        return "dark" if theme_value == "dark" else "light"
+
+    def _detect_windows_theme(self) -> Optional[str]:
+        if os.name != "nt":
+            return None
+        try:
+            import winreg  # type: ignore
+
+            with winreg.OpenKey(
+                winreg.HKEY_CURRENT_USER,
+                r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize",
+            ) as key:
+                value, _ = winreg.QueryValueEx(key, "AppsUseLightTheme")
+        except Exception:
+            return None
+        try:
+            return "light" if int(value) else "dark"
+        except (TypeError, ValueError):
+            return None
+
+    def _detect_linux_theme(self) -> Optional[str]:
+        if sys.platform not in {"linux", "linux2"}:
+            return None
+        gtk_theme = os.environ.get("GTK_THEME", "").lower()
+        if gtk_theme:
+            if "dark" in gtk_theme:
+                return "dark"
+            if "light" in gtk_theme:
+                return "light"
+        gsettings_commands = [
+            ["gsettings", "get", "org.gnome.desktop.interface", "color-scheme"],
+            ["gsettings", "get", "org.gnome.desktop.interface", "gtk-theme"],
+        ]
+        for command in gsettings_commands:
+            try:
+                result = subprocess.check_output(command, stderr=subprocess.DEVNULL)
+            except (subprocess.CalledProcessError, FileNotFoundError, PermissionError, OSError):
+                continue
+            theme_value = result.decode("utf-8", "ignore").strip().strip("'\"").lower()
+            if "dark" in theme_value:
+                return "dark"
+            if "light" in theme_value:
+                return "light"
+        return None
+
+    def _apply_theme(self, theme: str) -> None:
+        if self._tk_root is None or self._ttk_module is None:
+            return
+        ttk = self._ttk_module
+        tk_module = self._tk_module
+        background = "#0c0c0c" if theme == "dark" else "#f2f2f2"
+        foreground = "#f7f7f7" if theme == "dark" else "#1a1a1a"
+
+        style = ttk.Style(self._tk_root)
+        current_theme = style.theme_use()
+        try:
+            style.theme_use(current_theme)
+        except Exception:
+            style.theme_use("clam")
+
+        self._tk_root.configure(background=background)
+        style.configure("Poster.TFrame", background=background)
+        style.configure("PosterImage.TLabel", background=background)
+        style.configure(
+            "PosterName.TLabel",
+            background=background,
+            foreground=foreground,
+        )
+        if tk_module is not None:
+            try:
+                self._tk_root.option_add("*Background", background)
+                self._tk_root.option_add("*Foreground", foreground)
+            except tk_module.TclError:
+                pass
+        self._current_theme = theme
 
 
 # ---------------------------------------------------------------------------
