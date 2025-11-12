@@ -214,8 +214,20 @@ class PosterGallery:
     def _load_image(self, url: str) -> Optional[Any]:
         if url in self._cache:
             return self._cache[url]
+        request = urllib.request.Request(url)
+        # Some poster CDNs (such as the Amazon-backed hosts returned by OMDb)
+        # reject requests that lack a browser-like ``User-Agent`` header. The
+        # default ``urllib`` header triggers 403 responses for some posters,
+        # which manifested as the GUI occasionally showing fewer posters than
+        # listed in the terminal. We send a permissive User-Agent to maximise
+        # compatibility with those hosts.
+        request.add_header(
+            "User-Agent",
+            "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+            "(KHTML, like Gecko) Chrome/124.0 Safari/537.36",
+        )
         try:
-            with urllib.request.urlopen(url, timeout=10) as response:
+            with urllib.request.urlopen(request, timeout=10) as response:
                 image_data = response.read()
         except (urllib.error.URLError, TimeoutError, ValueError):
             self._cache[url] = None
