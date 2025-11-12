@@ -46,6 +46,7 @@ import random
 import re
 import sys
 import subprocess
+import textwrap
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -170,6 +171,8 @@ class PosterGallery:
         self._thumb_width = max(60, thumbnail_width)
         self._image_module: Optional[Any] = None
         self._image_tk_module: Optional[Any] = None
+        self._image_draw_module: Optional[Any] = None
+        self._image_font_module: Optional[Any] = None
         self._tk_module: Optional[Any] = None
         self._ttk_module: Optional[Any] = None
         self._supported = True
@@ -179,6 +182,14 @@ class PosterGallery:
             self._image_module = pil_image
         else:
             self._supported = False
+        if importlib.util.find_spec("PIL.ImageDraw") is not None:
+            from PIL import ImageDraw as pil_imagedraw  # type: ignore
+
+            self._image_draw_module = pil_imagedraw
+        if importlib.util.find_spec("PIL.ImageFont") is not None:
+            from PIL import ImageFont as pil_imagefont  # type: ignore
+
+            self._image_font_module = pil_imagefont
         if importlib.util.find_spec("PIL.ImageTk") is not None:
             from PIL import ImageTk as pil_imagetk  # type: ignore
 
@@ -211,7 +222,7 @@ class PosterGallery:
             and self._ttk_module is not None
         )
 
-    def _load_image(self, url: str) -> Optional[Any]:
+    def _load_image(self, url: str, label: str) -> Optional[Any]:
         if url in self._cache:
             return self._cache[url]
         request = urllib.request.Request(url)
@@ -230,17 +241,64 @@ class PosterGallery:
             with urllib.request.urlopen(request, timeout=10) as response:
                 image_data = response.read()
         except (urllib.error.URLError, TimeoutError, ValueError):
-            self._cache[url] = None
-            return None
+            image_data = None
         image = None
-        if self._image_module is not None:
+        if image_data is not None and self._image_module is not None:
             try:
                 image = self._image_module.open(io.BytesIO(image_data))
             except Exception:  # pragma: no cover - defensive against corrupt images
                 image = None
+        if image is None:
+            image = self._create_placeholder(label)
         if image is not None:
             image = image.convert("RGB")
         self._cache[url] = image
+        return image
+
+    def _create_placeholder(self, label: str) -> Optional[Any]:
+        if self._image_module is None:
+            return None
+        width = self._thumb_width
+        height = max(1, int(width * 1.5))
+        background_colour = "#242424"
+        foreground_colour = "#f2f2f2"
+        image = self._image_module.new("RGB", (width, height), color=background_colour)
+
+        if self._image_draw_module is None:
+            return image
+
+        draw = self._image_draw_module.Draw(image)
+        font = None
+        if self._image_font_module is not None:
+            try:
+                font = self._image_font_module.load_default()
+            except Exception:
+                font = None
+
+        label_text = label.strip() or "Poster unavailable"
+        wrapped_lines = textwrap.wrap(label_text, width=18)
+        if not wrapped_lines:
+            wrapped_lines = ["Poster unavailable"]
+        if len(wrapped_lines) > 3:
+            wrapped_lines = wrapped_lines[:3]
+            wrapped_lines[-1] += "…"
+        text = "\n".join(wrapped_lines)
+        try:
+            bbox = draw.multiline_textbbox((0, 0), text, font=font, align="center")
+            text_width = bbox[2] - bbox[0]
+            text_height = bbox[3] - bbox[1]
+        except AttributeError:
+            text_width, text_height = draw.multiline_textsize(text, font=font)
+
+        x_position = (width - text_width) / 2
+        y_position = (height - text_height) / 2
+        draw.multiline_text(
+            (x_position, y_position),
+            text,
+            font=font,
+            fill=foreground_colour,
+            align="center",
+        )
         return image
 
     def display(self, poster_items: Sequence[Tuple[str, str]], title: str) -> None:
@@ -251,7 +309,7 @@ class PosterGallery:
             return
         images: List[Tuple[str, Any]] = []
         for name, url in poster_items:
-            image = self._load_image(url)
+            image = self._load_image(url, name)
             if image is None or image.width == 0 or image.height == 0:
                 continue
             aspect = image.height / image.width
