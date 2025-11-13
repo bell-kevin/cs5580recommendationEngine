@@ -494,6 +494,7 @@ class PosterGallery:
 
 
 TITLE_TOKEN_PATTERN = re.compile(r"[A-Za-z0-9']+")
+TITLE_YEAR_SUFFIX_PATTERN = re.compile(r"\s*\(\d{4}\)$")
 
 
 def parse_year_from_title(title: str) -> Optional[int]:
@@ -512,6 +513,12 @@ def tokenize(text: str) -> List[str]:
     """Tokenise ``text`` into lowercase alphanumeric words."""
 
     return [token.lower() for token in TITLE_TOKEN_PATTERN.findall(text)]
+
+
+def strip_year_suffix(title: str) -> str:
+    """Return ``title`` without a trailing ``(YYYY)`` year annotation."""
+
+    return TITLE_YEAR_SUFFIX_PATTERN.sub("", title).strip()
 
 
 def normalise_imdb_id(raw_id: str) -> str:
@@ -799,7 +806,7 @@ def print_movie_list(
                     posters_to_display.append((movie.title, metadata.poster_url))
 
         detail_line = (
-            f"{movie.movie_id:>5} | {movie.title} | {year_display} | {genres_display} | "
+            f"{movie.movie_id:>5} | {strip_year_suffix(movie.title)} | {year_display} | {genres_display} | "
             f"IMDB rating: {rating_display}"
         )
         if poster_display == "Unavailable":
@@ -901,11 +908,17 @@ def handle_select(recommender: MovieRecommender, arguments: List[str]) -> None:
 
 def handle_clear(recommender: MovieRecommender) -> None:
     previous = recommender.last_recommendations()
+    header = "Previous recommendations restored"
     if not previous:
-        print("There are no previous recommendations to show.")
-        return
+        previous = recommender.random_recommendations()
+        if not previous:
+            print("There are no recommendations available at the moment.")
+            recommender.set_current_display([])
+            return
+        recommender.set_last_recommendations(previous)
+        header = "No saved recommendations; showing random picks"
     recommender.set_current_display(previous)
-    display_movie_ids(recommender, previous, "Previous recommendations restored")
+    display_movie_ids(recommender, previous, header)
 
 
 def handle_recommend(recommender: MovieRecommender) -> None:
